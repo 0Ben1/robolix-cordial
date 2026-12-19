@@ -1,0 +1,255 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Parameterized bubblewrap launcher for Roblox Cordial.
+# Override any path via environment variables before running:
+#   CORDIAL_BIN          Path to the built cordial-run binary
+#   ROBOLIX_INPUT_DIR    Directory containing base.apk and x86_64/ libs
+#   ROBOLIX_PROFILE_HOME Isolated profile home directory
+#   ROBOLIX_SESSION_DIR  Per-session scratch/runtime/log directory
+#   CORDIAL_PROFILE      Cordial profile name (default: default)
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+
+BINARY="${CORDIAL_BIN:-$REPO_ROOT/target/release/cordial-run}"
+if [[ ! -x "$BINARY" ]]; then
+    printf '%s\n' "roblox-cordial: cordial-run binary not found or not executable at: $BINARY" >&2
+    printf '%s\n' 'Build it first (cargo build --release) or set CORDIAL_BIN=/path/to/cordial-run.' >&2
+    exit 1
+fi
+BINARY="$(readlink -f "$BINARY")"
+BINARY_DIR="$(dirname "$BINARY")"
+BINARY_NAME="$(basename "$BINARY")"
+
+INPUT_DIR="${ROBOLIX_INPUT_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/robolix-cordial/input}"
+APK_PATH="${ROBOLIX_APK:-$INPUT_DIR/base.apk}"
+LIB_DIR="${ROBOLIX_LIB_DIR:-$INPUT_DIR/x86_64}"
+PROFILE_NAME="${CORDIAL_PROFILE:-default}"
+PROFILE_HOME="${ROBOLIX_PROFILE_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/robolix-cordial/profile-home}"
+SESSION_DIR="${ROBOLIX_SESSION_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/robolix-cordial/session}"
+
+LAUNCHER_UI="${ROBOLIX_LAUNCHER_UI:-$SCRIPT_DIR/cordial_launcher_ui.py}"
+PREPARE_SCRIPT="$SCRIPT_DIR/prepare_profile_launch.py"
+RECOVERY_SCRIPT="$SCRIPT_DIR/network_recovery.py"
+JOIN_URL="${1:-}"
+
+if (( $# > 1 )); then
+    printf '%s\n' 'Usage: roblox-cordial [roblox-link]' >&2
+    exit 2
+fi
+
+if [[ ! -f "$APK_PATH" || ! -d "$LIB_DIR" ]]; then
+    printf '%s\n' "roblox-cordial: missing Roblox APK ($APK_PATH) or extracted lib dir ($LIB_DIR)" >&2
+    printf '%s\n' 'Set ROBOLIX_INPUT_DIR (or ROBOLIX_APK and ROBOLIX_LIB_DIR) to your local Android build.' >&2
+    exit 1
+fi
+
+mkdir -p "$SESSION_DIR/scratch" "$SESSION_DIR/runtime" "$PROFILE_HOME/empty-plugins"
+chmod 700 "$SESSION_DIR" "$SESSION_DIR/runtime"
+
+HOST_RUNTIME="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+WAYLAND_SOCK=""
+if [[ -n "${WAYLAND_DISPLAY:-}" && -S "$HOST_RUNTIME/$WAYLAND_DISPLAY" ]]; then
+    WAYLAND_SOCK="$HOST_RUNTIME/$WAYLAND_DISPLAY"
+else
+    for candidate in "$HOST_RUNTIME"/wayland-*; do
+        if [[ -S "$candidate" ]]; then
+            WAYLAND_SOCK="$candidate"
+            break
+        fi
+    done
+fi
+
+if [[ -z "$WAYLAND_SOCK" ]]; then
+    echo "roblox-cordial: could not find an active Wayland socket in $HOST_RUNTIME" >&2
+    exit 1
+fi
+
+export XDG_RUNTIME_DIR="$HOST_RUNTIME"
+export WAYLAND_DISPLAY="$(basename "$WAYLAND_SOCK")"
+
+# Replace only the exact profile holder on a browser-requested join.
+PREPARE=(python3 "$PREPARE_SCRIPT"
+    --profile-dir "$PROFILE_HOME/data/cordial/profiles/$PROFILE_NAME"
+    --allow-executable "$BINARY")
+
+# For non-web launches, fail fast before showing the settings popup if a client
+# already holds this profile lock.
+if [[ -z "$JOIN_URL" && -f "$PREPARE_SCRIPT" ]]; then
+    PREPARE_STATUS=0
+    "${PREPARE[@]}" || PREPARE_STATUS=$?
+    if (( PREPARE_STATUS == 10 )); then
+        if [[ "${CORDIAL_NO_LAUNCHER_UI:-0}" != "1" && -f "$LAUNCHER_UI" ]]; then
+            /usr/bin/python3 "$LAUNCHER_UI" --already-running >/dev/null 2>"$SESSION_DIR/launcher-ui.log" || true
+        fi
+        exit 0
+    elif (( PREPARE_STATUS != 0 )); then
+        exit "$PREPARE_STATUS"
+    fi
+fi
+
+ENV_FILE="$(mktemp "$SESSION_DIR/scratch/launcher-env.XXXXXX")"
+rm_env_file() {
+    rm -f "$ENV_FILE"
+}
+
+if [[ "${CORDIAL_NO_LAUNCHER_UI:-0}" == "1" ]]; then
+    if [[ -f "$LAUNCHER_UI" ]]; then
+        /usr/bin/python3 "$LAUNCHER_UI" --headless-env-only --env-file "$ENV_FILE"
+    else
+        cat >"$ENV_FILE" <<'EOF'
+CORDIAL_GRAPHICS=vulkan
+CORDIAL_RESOLUTION=1280x720
+CORDIAL_RENDER_SCALE=0.75
+CORDIAL_TITLE_BAR=hidden
+EOF
+    fi
+elif [[ -f "$LAUNCHER_UI" ]]; then
+    UI_ARGS=(/usr/bin/python3 "$LAUNCHER_UI" --env-file "$ENV_FILE")
+    if [[ -n "$JOIN_URL" ]]; then
+        UI_ARGS+=(--web-join)
+    fi
+    UI_STATUS=0
+    "${UI_ARGS[@]}" 2>"$SESSION_DIR/launcher-ui.log" || UI_STATUS=$?
+    if (( UI_STATUS == 10 )); then
+        rm_env_file
+        exit 0
+    elif (( UI_STATUS != 0 )); then
+        rm_env_file
+        cat "$SESSION_DIR/launcher-ui.log" >&2 || true
+        exit "$UI_STATUS"
+    fi
+fi
+
+# For browser joins, replace any existing profile holder only after Launch is confirmed.
+if [[ -n "$JOIN_URL" && -f "$PREPARE_SCRIPT" ]]; then
+    PREPARE+=(--replace)
+    PREPARE_STATUS=0
+    "${PREPARE[@]}" || PREPARE_STATUS=$?
+    if (( PREPARE_STATUS == 10 )); then
+        rm_env_file
+        exit 0
+    elif (( PREPARE_STATUS != 0 )); then
+        rm_env_file
+        exit "$PREPARE_STATUS"
+    fi
+fi
+
+BWRAP_ARGS=(
+    bwrap
+    --die-with-parent
+    --unshare-pid
+    --unshare-ipc
+    --ro-bind /usr /usr
+    --symlink usr/lib /lib
+    --symlink usr/lib /lib64
+    --symlink usr/bin /bin
+    --ro-bind "$BINARY_DIR" /cordial-bin
+    --ro-bind "$APK_PATH" /input/base.apk
+    --ro-bind "$LIB_DIR" /input/x86_64
+    --proc /proc
+    --dev /dev
+    --dir /etc
+    --dir /run
+    --dir /home
+    --bind "$PROFILE_HOME" /home/test
+    --bind "$SESSION_DIR/scratch" /scratch
+    --bind "$SESSION_DIR/scratch" /tmp
+    --dir /var
+    --bind "$SESSION_DIR/scratch" /var/tmp
+    --bind "$SESSION_DIR/runtime" /run/test
+    --chdir /home/test
+    --clearenv
+)
+
+for path in /etc/fonts /etc/ssl /etc/ca-certificates /etc/ld.so.cache /etc/machine-id /sys /etc/resolv.conf /etc/hosts /etc/nsswitch.conf; do
+    if [[ -e "$path" ]]; then
+        BWRAP_ARGS+=(--ro-bind "$path" "$path")
+    fi
+done
+
+if [[ -d /dev/dri ]]; then
+    BWRAP_ARGS+=(--dev-bind /dev/dri /dev/dri)
+fi
+
+BWRAP_ARGS+=(--ro-bind "$WAYLAND_SOCK" /run/test/wayland-0)
+
+if [[ -S "$HOST_RUNTIME/pipewire-0" ]]; then
+    BWRAP_ARGS+=(--ro-bind "$HOST_RUNTIME/pipewire-0" /run/test/pipewire-0)
+fi
+if [[ -d "$HOST_RUNTIME/pulse" ]]; then
+    BWRAP_ARGS+=(--ro-bind "$HOST_RUNTIME/pulse" /run/test/pulse)
+fi
+
+BWRAP_ARGS+=(
+    --setenv PATH /usr/bin
+    --setenv HOME /home/test
+    --setenv TMPDIR /scratch
+    --setenv XDG_CONFIG_HOME /home/test/config
+    --setenv XDG_DATA_HOME /home/test/data
+    --setenv XDG_CACHE_HOME /home/test/cache
+    --setenv XDG_STATE_HOME /home/test/state
+    --setenv XDG_RUNTIME_DIR /run/test
+    --setenv LANG C.UTF-8
+    --setenv CORDIAL_SKIP_CLIPBOARD 1
+    --setenv CORDIAL_GAMEMODE 0
+    --setenv CORDIAL_PLUGIN_DIR /home/test/empty-plugins
+    --setenv CORDIAL_PLUGIN_RECONCILE 0
+    --setenv CORDIAL_POINTER_LOCK_SURFACE canvas
+    --setenv CORDIAL_DEV_CONTROL 0
+    --setenv CORDIAL_DEV_CONTROL_SOCKET /scratch/devctl.sock
+    --setenv RUST_BACKTRACE 1
+    --setenv WAYLAND_DISPLAY wayland-0
+    --setenv XDG_SESSION_TYPE wayland
+    --setenv XDG_CURRENT_DESKTOP "${XDG_CURRENT_DESKTOP:-Hyprland}"
+    --setenv XDG_SESSION_DESKTOP "${XDG_SESSION_DESKTOP:-Hyprland}"
+    --setenv GDK_BACKEND wayland
+)
+
+while IFS='=' read -r key val; do
+    if [[ "$key" =~ ^CORDIAL_[A-Z0-9_]+$ && "$val" =~ ^[A-Za-z0-9._-]+$ ]]; then
+        BWRAP_ARGS+=(--setenv "$key" "$val")
+    fi
+done <"$ENV_FILE"
+rm_env_file
+
+BWRAP_ARGS+=(
+    --
+    "/cordial-bin/$BINARY_NAME"
+    --lib-dir /input/x86_64
+    --apk /input/base.apk
+    --profile "$PROFILE_NAME"
+    --host-libc
+    --jni-onload
+    --game-activity
+    --run 0
+)
+
+if [[ -n "$JOIN_URL" ]]; then
+    BWRAP_ARGS+=(--join-url "$JOIN_URL")
+fi
+
+"${BWRAP_ARGS[@]}" >"$SESSION_DIR/stdout.log" 2>"$SESSION_DIR/stderr.log" &
+BWRAP_PID=$!
+
+if [[ -f "$RECOVERY_SCRIPT" ]]; then
+    python3 "$RECOVERY_SCRIPT" \
+        --parent-pid "$BWRAP_PID" \
+        --executable "$BINARY" \
+        >"$SESSION_DIR/network-recovery.log" 2>&1 &
+    RECOVERY_PID=$!
+else
+    RECOVERY_PID=""
+fi
+
+cleanup() {
+    rm_env_file
+    if [[ -n "${RECOVERY_PID:-}" ]]; then
+        kill "$RECOVERY_PID" 2>/dev/null || true
+        wait "$RECOVERY_PID" 2>/dev/null || true
+    fi
+}
+trap cleanup EXIT INT TERM
+
+wait "$BWRAP_PID"
